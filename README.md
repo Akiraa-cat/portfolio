@@ -56,17 +56,19 @@ can still point to those files in `public/images`.
 
 ## Production image storage
 
-For persistent uploads on Vercel, create an unsigned Cloudinary upload preset and
-configure:
+For persistent uploads on Vercel, create an ImgBB API key and configure it
+server-side:
 
 ```env
-CLOUDINARY_CLOUD_NAME=...
-CLOUDINARY_UPLOAD_PRESET=...
+IMGBB_API_KEY=...
 ```
 
-The admin upload endpoint sends files to Cloudinary in production and stores the
-returned secure URL in Neon. Local development falls back to `public/images`.
-External HTTPS image URLs can also be pasted directly without uploading.
+When `IMGBB_API_KEY` is set, the admin upload endpoint sends files to ImgBB and
+stores the returned image URL in Neon. Local development without the key falls
+back to `public/images`; production requires the key. Keep it private and do
+not expose it through a `NUXT_PUBLIC_` variable. ImgBB has upload and service
+constraints, so it should not be treated as unlimited storage. External HTTPS
+image URLs can also be pasted directly without uploading.
 
 ## Vercel
 
@@ -75,6 +77,7 @@ Import the repository in Vercel and configure these environment variables:
 - `SPOTIFY_CLIENT_ID`
 - `SPOTIFY_CLIENT_SECRET`
 - `SPOTIFY_REFRESH_TOKEN`
+- `IMGBB_API_KEY`
 
 The project uses the Vercel Nitro preset and serves `/api/spotify` as a serverless route.
 

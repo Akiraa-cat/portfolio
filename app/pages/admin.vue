@@ -1,5 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import {
+  computed,
+  nextTick,
+  onMounted,
+  reactive,
+  ref,
+  type CSSProperties
+} from 'vue'
 import '~/assets/admin.css'
 
 useHead({
@@ -22,20 +29,70 @@ const uploadFolder = ref('')
 const uploadPrefix = ref('')
 const uploadTarget = ref('')
 const cropModalOpen = ref(false)
-const cropCanvas = ref<HTMLCanvasElement>()
-const cropZoom = ref(1)
-const cropAspect = ref(4 / 3)
-const cropX = ref(0)
-const cropY = ref(0)
+const cropSaving = ref(false)
+const cropStage = ref<HTMLDivElement>()
+const cropImageAspect = ref(4 / 3)
+const cropImageSrc = ref('')
+const cropRect = reactive({ x: 0.06, y: 0.06, width: 0.88, height: 0.88 })
 let cropSourceImage: HTMLImageElement | null = null
 let cropObjectUrl = ''
 let cropFile: File | null = null
+type CropHandle =
+  | 'top-left'
+  | 'top'
+  | 'top-right'
+  | 'right'
+  | 'bottom-right'
+  | 'bottom'
+  | 'bottom-left'
+  | 'left'
+
+type CropRect = { x: number; y: number; width: number; height: number }
+
 let cropDragStart: {
-  x: number
-  y: number
-  offsetX: number
-  offsetY: number
+  pointerX: number
+  pointerY: number
+  boundsWidth: number
+  boundsHeight: number
+  handle: CropHandle
+  rect: CropRect
 } | null = null
+const cropHandles: CropHandle[] = [
+  'top-left',
+  'top',
+  'top-right',
+  'right',
+  'bottom-right',
+  'bottom',
+  'bottom-left',
+  'left'
+]
+const cropShadePath = computed(() => {
+  const left = cropRect.x * 1000
+  const top = cropRect.y * 1000
+  const right = (cropRect.x + cropRect.width) * 1000
+  const bottom = (cropRect.y + cropRect.height) * 1000
+  return `M0 0H1000V1000H0Z M${left} ${top}H${right}V${bottom}H${left}Z`
+})
+const cropGridPath = computed(() => {
+  const left = cropRect.x * 1000
+  const top = cropRect.y * 1000
+  const right = (cropRect.x + cropRect.width) * 1000
+  const bottom = (cropRect.y + cropRect.height) * 1000
+  const verticalOne = left + (right - left) / 3
+  const verticalTwo = left + ((right - left) * 2) / 3
+  const horizontalOne = top + (bottom - top) / 3
+  const horizontalTwo = top + ((bottom - top) * 2) / 3
+  return `M${verticalOne} ${top}V${bottom} M${verticalTwo} ${top}V${bottom} M${left} ${horizontalOne}H${right} M${left} ${horizontalTwo}H${right}`
+})
+const cropCornerPath = computed(() => {
+  const left = cropRect.x * 1000
+  const top = cropRect.y * 1000
+  const right = (cropRect.x + cropRect.width) * 1000
+  const bottom = (cropRect.y + cropRect.height) * 1000
+  const corner = Math.min(right - left, bottom - top, 72)
+  return `M${left + corner} ${top}H${left}V${top + corner} M${right - corner} ${top}H${right}V${top + corner} M${right} ${bottom - corner}V${bottom}H${right - corner} M${left + corner} ${bottom}H${left}V${bottom - corner}`
+})
 
 const data = reactive<Record<ResourceName, any[]>>({
   projects: [],
@@ -253,87 +310,193 @@ function chooseUpload(folder: string, prefix: string, target: string) {
   uploadInput.value?.click()
 }
 
-function drawCrop() {
-  const canvas = cropCanvas.value
-  const image = cropSourceImage
-  if (!canvas || !image) return
-
-  const context = canvas.getContext('2d')
-  if (!context) return
-
-  const width = 1200
-  const height = Math.round(width / cropAspect.value)
-  canvas.width = width
-  canvas.height = height
-
-  const scale =
-    Math.max(width / image.naturalWidth, height / image.naturalHeight) *
-    cropZoom.value
-  const drawWidth = image.naturalWidth * scale
-  const drawHeight = image.naturalHeight * scale
-  const maxX = Math.max(0, (drawWidth - width) / 2)
-  const maxY = Math.max(0, (drawHeight - height) / 2)
-  const offsetX = Math.max(-maxX, Math.min(maxX, cropX.value))
-  const offsetY = Math.max(-maxY, Math.min(maxY, cropY.value))
-
-  context.clearRect(0, 0, width, height)
-  context.drawImage(
-    image,
-    (width - drawWidth) / 2 + offsetX,
-    (height - drawHeight) / 2 + offsetY,
-    drawWidth,
-    drawHeight
-  )
+function editPreviewCrop(
+  source: string,
+  folder: string,
+  prefix: string,
+  target: string
+) {
+  uploadFolder.value = folder
+  uploadPrefix.value = prefix
+  uploadTarget.value = target
+  openCropSource(source)
 }
 
-async function openCrop(file: File) {
+async function openCropSource(source: string, file: File | null = null) {
+  if (cropObjectUrl) URL.revokeObjectURL(cropObjectUrl)
+  cropObjectUrl = ''
+  cropImageSrc.value = ''
+  cropSaving.value = false
   cropFile = file
-  cropZoom.value = 1
-  cropX.value = 0
-  cropY.value = 0
-  cropAspect.value =
-    uploadFolder.value === 'film'
-      ? uploadPrefix.value === 'L'
-        ? 16 / 9
-        : 2 / 3
-      : 4 / 3
-  cropObjectUrl = URL.createObjectURL(file)
-  cropSourceImage = new Image()
-  cropSourceImage.onload = async () => {
+  Object.assign(cropRect, { x: 0.06, y: 0.06, width: 0.88, height: 0.88 })
+  let imageSource = ''
+  let loadCrossOrigin = false
+  try {
+    if (file) {
+      cropObjectUrl = URL.createObjectURL(file)
+      imageSource = cropObjectUrl
+    } else {
+      const imageUrl = new URL(source, window.location.href)
+      if (!['http:', 'https:'].includes(imageUrl.protocol)) {
+        throw new Error('Enter an HTTP(S) image URL before cropping.')
+      }
+
+      if (imageUrl.origin === window.location.origin) {
+        imageSource = imageUrl.href
+      } else {
+        const response = await fetch(
+          `/api/admin/crop-source?url=${encodeURIComponent(imageUrl.href)}`,
+          { credentials: 'same-origin' }
+        )
+        if (!response.ok) {
+          const payload = (await response.json().catch(() => ({}))) as {
+            statusMessage?: string
+          }
+          if (
+            response.status === 400 &&
+            payload.statusMessage ===
+              'This image host is not supported for cropping.'
+          ) {
+            imageSource = imageUrl.href
+            loadCrossOrigin = true
+          } else {
+            throw new Error(
+              payload.statusMessage || 'Could not load this image for cropping.'
+            )
+          }
+        } else {
+          cropObjectUrl = URL.createObjectURL(await response.blob())
+          imageSource = cropObjectUrl
+        }
+      }
+    }
+  } catch (error) {
+    cropFile = null
+    notice.value =
+      error instanceof Error
+        ? error.message
+        : 'Could not load this image for cropping.'
+    return
+  }
+
+  cropImageSrc.value = imageSource
+  const image = new Image()
+  cropSourceImage = image
+  image.onload = async () => {
+    if (cropSourceImage !== image) return
+    cropImageAspect.value = image.naturalWidth / image.naturalHeight
     cropModalOpen.value = true
     await nextTick()
-    drawCrop()
   }
-  cropSourceImage.src = cropObjectUrl
+  image.onerror = () => {
+    if (cropSourceImage !== image) return
+    closeCrop()
+    notice.value =
+      'Could not load this image for cropping. Use an HTTP(S) image URL that allows CORS, or upload the image file.'
+  }
+  if (loadCrossOrigin) image.crossOrigin = 'anonymous'
+  image.src = imageSource
+}
+
+function openCrop(file: File) {
+  openCropSource('', file)
 }
 
 function closeCrop() {
   cropModalOpen.value = false
+  cropSaving.value = false
   cropFile = null
   cropSourceImage = null
+  cropDragStart = null
   if (cropObjectUrl) URL.revokeObjectURL(cropObjectUrl)
   cropObjectUrl = ''
+  cropImageSrc.value = ''
 }
 
-function startCropDrag(event: PointerEvent) {
-  cropDragStart = {
-    x: event.clientX,
-    y: event.clientY,
-    offsetX: cropX.value,
-    offsetY: cropY.value
+function cropHandleStyle(handle: CropHandle): CSSProperties {
+  const left =
+    handle === 'top' || handle === 'bottom'
+      ? cropRect.x
+      : handle.includes('left')
+        ? cropRect.x
+        : handle.includes('right')
+          ? cropRect.x + cropRect.width
+          : cropRect.x + cropRect.width / 2
+  const top =
+    handle === 'left' || handle === 'right'
+      ? cropRect.y
+      : handle.startsWith('top')
+        ? cropRect.y
+        : handle.startsWith('bottom')
+          ? cropRect.y + cropRect.height
+          : cropRect.y + cropRect.height / 2
+
+  return {
+    left: `${left * 100}%`,
+    top: `${top * 100}%`,
+    width:
+      handle === 'top' || handle === 'bottom'
+        ? `${cropRect.width * 100}%`
+        : undefined,
+    height:
+      handle === 'left' || handle === 'right'
+        ? `${cropRect.height * 100}%`
+        : undefined
   }
-  ;(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId)
+}
+
+function startCropResize(event: PointerEvent, handle: CropHandle) {
+  const bounds = cropStage.value?.getBoundingClientRect()
+  if (!bounds) return
+
+  cropDragStart = {
+    pointerX: event.clientX,
+    pointerY: event.clientY,
+    boundsWidth: bounds.width,
+    boundsHeight: bounds.height,
+    handle,
+    rect: { ...cropRect }
+  }
+  ;(event.currentTarget as HTMLButtonElement).setPointerCapture(event.pointerId)
 }
 
 function moveCrop(event: PointerEvent) {
   if (!cropDragStart) return
-  cropX.value = cropDragStart.offsetX + event.clientX - cropDragStart.x
-  cropY.value = cropDragStart.offsetY + event.clientY - cropDragStart.y
-  drawCrop()
+
+  const { handle, rect, boundsWidth, boundsHeight } = cropDragStart
+  const dx = (event.clientX - cropDragStart.pointerX) / boundsWidth
+  const dy = (event.clientY - cropDragStart.pointerY) / boundsHeight
+  const minSize = 0.12
+  let left = rect.x
+  let top = rect.y
+  let right = rect.x + rect.width
+  let bottom = rect.y + rect.height
+
+  if (handle.includes('left'))
+    left = Math.max(0, Math.min(right - minSize, rect.x + dx))
+  if (handle.includes('right'))
+    right = Math.min(1, Math.max(left + minSize, rect.x + rect.width + dx))
+  if (handle.startsWith('top'))
+    top = Math.max(0, Math.min(bottom - minSize, rect.y + dy))
+  if (handle.startsWith('bottom'))
+    bottom = Math.min(1, Math.max(top + minSize, rect.y + rect.height + dy))
+
+  Object.assign(cropRect, {
+    x: left,
+    y: top,
+    width: right - left,
+    height: bottom - top
+  })
 }
 
 function endCropDrag() {
   cropDragStart = null
+}
+
+function replaceCropPhoto() {
+  if (!uploadInput.value) return
+  uploadInput.value.value = ''
+  uploadInput.value.click()
 }
 
 async function uploadFile(file: File) {
@@ -369,10 +532,32 @@ async function uploadImage(event: Event) {
 }
 
 async function applyCrop() {
-  const canvas = cropCanvas.value
-  if (!canvas || !cropFile) return
+  const image = cropSourceImage
+  if (!image || cropSaving.value) return
 
+  cropSaving.value = true
   try {
+    const sourceX = cropRect.x * image.naturalWidth
+    const sourceY = cropRect.y * image.naturalHeight
+    const sourceWidth = cropRect.width * image.naturalWidth
+    const sourceHeight = cropRect.height * image.naturalHeight
+    const scale = Math.min(1, 1800 / Math.max(sourceWidth, sourceHeight))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.max(1, Math.round(sourceWidth * scale))
+    canvas.height = Math.max(1, Math.round(sourceHeight * scale))
+    const context = canvas.getContext('2d')
+    if (!context) throw new Error('Could not prepare the cropped image.')
+    context.drawImage(
+      image,
+      sourceX,
+      sourceY,
+      sourceWidth,
+      sourceHeight,
+      0,
+      0,
+      canvas.width,
+      canvas.height
+    )
     const blob = await new Promise<Blob>((resolve, reject) => {
       canvas.toBlob(
         (result) =>
@@ -381,11 +566,21 @@ async function applyCrop() {
         0.92
       )
     })
-    const filename = cropFile.name.replace(/\.[^.]+$/, '.jpg')
+    const filename = (cropFile?.name || 'cropped-image.jpg').replace(
+      /\.[^.]+$/,
+      '.jpg'
+    )
     await uploadFile(new File([blob], filename, { type: 'image/jpeg' }))
     closeCrop()
   } catch (error) {
-    notice.value = error instanceof Error ? error.message : 'Upload failed.'
+    notice.value =
+      error instanceof DOMException && error.name === 'SecurityError'
+        ? 'This image host does not allow browser cropping. Try an image URL that allows CORS or upload the image file.'
+        : error instanceof Error
+          ? error.message
+          : 'Upload failed.'
+  } finally {
+    cropSaving.value = false
   }
 }
 
@@ -503,6 +698,24 @@ onMounted(async () => {
             >
             <div v-if="forms.projects.image_1" class="admin-image-preview">
               <img :src="forms.projects.image_1" alt="Image 1 preview" />
+              <button
+                type="button"
+                class="admin-preview-crop"
+                aria-label="Edit image 1 crop"
+                title="Edit crop"
+                @click="
+                  editPreviewCrop(
+                    forms.projects.image_1,
+                    'project',
+                    '',
+                    'projects.image_1'
+                  )
+                "
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M8 3H3v5m13-5h5v5m0 8v5h-5M8 21H3v-5M8 8h8v8H8z" />
+                </svg>
+              </button>
             </div>
             <label
               >Image 2 — URL or local path<input
@@ -517,6 +730,24 @@ onMounted(async () => {
             >
             <div v-if="forms.projects.image_2" class="admin-image-preview">
               <img :src="forms.projects.image_2" alt="Image 2 preview" />
+              <button
+                type="button"
+                class="admin-preview-crop"
+                aria-label="Edit image 2 crop"
+                title="Edit crop"
+                @click="
+                  editPreviewCrop(
+                    forms.projects.image_2,
+                    'project',
+                    '',
+                    'projects.image_2'
+                  )
+                "
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M8 3H3v5m13-5h5v5m0 8v5h-5M8 21H3v-5M8 8h8v8H8z" />
+                </svg>
+              </button>
             </div>
             <label
               >Image 3 — URL or local path<input
@@ -531,6 +762,24 @@ onMounted(async () => {
             >
             <div v-if="forms.projects.image_3" class="admin-image-preview">
               <img :src="forms.projects.image_3" alt="Image 3 preview" />
+              <button
+                type="button"
+                class="admin-preview-crop"
+                aria-label="Edit image 3 crop"
+                title="Edit crop"
+                @click="
+                  editPreviewCrop(
+                    forms.projects.image_3,
+                    'project',
+                    '',
+                    'projects.image_3'
+                  )
+                "
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M8 3H3v5m13-5h5v5m0 8v5h-5M8 21H3v-5M8 8h8v8H8z" />
+                </svg>
+              </button>
             </div>
             <label
               >Sort order<input
@@ -579,6 +828,24 @@ onMounted(async () => {
                 :src="forms.films.landscape_image"
                 alt="Landscape image preview"
               />
+              <button
+                type="button"
+                class="admin-preview-crop"
+                aria-label="Edit landscape image crop"
+                title="Edit crop"
+                @click="
+                  editPreviewCrop(
+                    forms.films.landscape_image,
+                    'film',
+                    'L',
+                    'films.landscape_image'
+                  )
+                "
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M8 3H3v5m13-5h5v5m0 8v5h-5M8 21H3v-5M8 8h8v8H8z" />
+                </svg>
+              </button>
             </div>
             <label
               >Portrait image — URL or local path<input
@@ -600,6 +867,24 @@ onMounted(async () => {
                 :src="forms.films.portrait_image"
                 alt="Portrait image preview"
               />
+              <button
+                type="button"
+                class="admin-preview-crop"
+                aria-label="Edit portrait image crop"
+                title="Edit crop"
+                @click="
+                  editPreviewCrop(
+                    forms.films.portrait_image,
+                    'film',
+                    'P',
+                    'films.portrait_image'
+                  )
+                "
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M8 3H3v5m13-5h5v5m0 8v5h-5M8 21H3v-5M8 8h8v8H8z" />
+                </svg>
+              </button>
             </div>
             <label
               >Sort order<input
@@ -634,6 +919,24 @@ onMounted(async () => {
                 :src="forms.certificates.image"
                 alt="Certificate image preview"
               />
+              <button
+                type="button"
+                class="admin-preview-crop"
+                aria-label="Edit certificate image crop"
+                title="Edit crop"
+                @click="
+                  editPreviewCrop(
+                    forms.certificates.image,
+                    'certificate',
+                    '',
+                    'certificates.image'
+                  )
+                "
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M8 3H3v5m13-5h5v5m0 8v5h-5M8 21H3v-5M8 8h8v8H8z" />
+                </svg>
+              </button>
             </div>
             <label
               >Sort order<input
@@ -706,6 +1009,24 @@ onMounted(async () => {
             >
             <div v-if="forms.galleries.image" class="admin-image-preview">
               <img :src="forms.galleries.image" alt="Gallery image preview" />
+              <button
+                type="button"
+                class="admin-preview-crop"
+                aria-label="Edit gallery image crop"
+                title="Edit crop"
+                @click="
+                  editPreviewCrop(
+                    forms.galleries.image,
+                    `gallery/${selectedGalleryCategory?.slug || 'uncategorized'}`,
+                    '',
+                    'galleries.image'
+                  )
+                "
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M8 3H3v5m13-5h5v5m0 8v5h-5M8 21H3v-5M8 8h8v8H8z" />
+                </svg>
+              </button>
             </div>
             <label
               >Height<input
@@ -775,34 +1096,124 @@ onMounted(async () => {
         <div class="admin-crop-header">
           <div>
             <p class="admin-eyebrow">Image editor</p>
-            <h2 id="crop-title">Crop and preview</h2>
+            <h2 id="crop-title">Crop photo</h2>
           </div>
-          <button type="button" @click="closeCrop">Close</button>
         </div>
-        <canvas
-          ref="cropCanvas"
-          :style="{ aspectRatio: cropAspect }"
-          @pointerdown="startCropDrag"
+        <div
+          ref="cropStage"
+          class="admin-crop-stage"
+          :style="{
+            aspectRatio: cropImageAspect,
+            width: `min(100%, 860px, ${62 * cropImageAspect}vh)`
+          }"
           @pointermove="moveCrop"
           @pointerup="endCropDrag"
           @pointercancel="endCropDrag"
-        />
-        <label class="admin-crop-zoom">
-          Zoom
-          <input
-            v-model.number="cropZoom"
-            type="range"
-            min="1"
-            max="3"
-            step="0.01"
-            @input="drawCrop"
+          @lostpointercapture="endCropDrag"
+        >
+          <img
+            :src="cropImageSrc"
+            alt="Photo being cropped"
+            draggable="false"
           />
-        </label>
-        <p>Drag the image to reposition it before uploading.</p>
+          <svg
+            class="admin-crop-overlay"
+            viewBox="0 0 1000 1000"
+            preserveAspectRatio="none"
+            aria-hidden="true"
+          >
+            <path
+              :d="cropShadePath"
+              fill="#020304"
+              fill-opacity="0.58"
+              fill-rule="evenodd"
+            />
+            <rect
+              :x="cropRect.x * 1000"
+              :y="cropRect.y * 1000"
+              :width="cropRect.width * 1000"
+              :height="cropRect.height * 1000"
+              fill="none"
+              stroke="white"
+              stroke-width="3"
+              vector-effect="non-scaling-stroke"
+            />
+            <path
+              :d="cropGridPath"
+              fill="none"
+              stroke="white"
+              stroke-opacity="0.82"
+              stroke-width="1.5"
+              vector-effect="non-scaling-stroke"
+            />
+            <path
+              :d="cropCornerPath"
+              fill="none"
+              stroke="white"
+              stroke-width="5"
+              vector-effect="non-scaling-stroke"
+            />
+          </svg>
+          <button
+            v-for="handle in cropHandles"
+            :key="handle"
+            type="button"
+            class="admin-crop-handle"
+            :class="`handle-${handle}`"
+            :style="cropHandleStyle(handle)"
+            :aria-label="`Adjust crop from ${handle.replace('-', ' ')}`"
+            :disabled="cropSaving"
+            @pointerdown.stop="startCropResize($event, handle)"
+          />
+          <div
+            v-if="cropSaving"
+            class="admin-crop-loading"
+            role="status"
+            aria-live="polite"
+          >
+            <span class="admin-crop-spinner" aria-hidden="true" />
+            <span>Saving crop...</span>
+          </div>
+        </div>
         <div class="admin-crop-actions">
-          <button type="button" @click="closeCrop">Cancel</button>
-          <button type="button" class="admin-primary" @click="applyCrop">
-            Apply crop and upload
+          <button
+            type="button"
+            class="crop-cancel"
+            aria-label="Cancel crop"
+            title="Cancel"
+            :disabled="cropSaving"
+            @click="closeCrop"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="m6 6 12 12M18 6 6 18" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            class="crop-done"
+            aria-label="Finish crop"
+            :title="cropSaving ? 'Saving crop' : 'Done'"
+            :disabled="cropSaving"
+            @click="applyCrop"
+          >
+            <svg v-if="!cropSaving" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="m5 12 4.5 4.5L19 7" />
+            </svg>
+            <span v-else class="admin-crop-spinner" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            class="crop-replace"
+            aria-label="Change photo"
+            title="Change photo"
+            :disabled="cropSaving"
+            @click="replaceCropPhoto"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M4 5.5h11.5a2 2 0 0 1 2 2V12" />
+              <path d="M15 3.5 17.5 5.5 15 7.5M20 18.5H8.5a2 2 0 0 1-2-2V12" />
+              <path d="m9 14.5-2.5-2.5L9 9.5" />
+            </svg>
           </button>
         </div>
       </div>

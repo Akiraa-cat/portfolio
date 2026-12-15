@@ -12,8 +12,7 @@ export default defineNuxtConfig({
     databaseUrl: process.env.DATABASE_URL || '',
     adminPassword: process.env.ADMIN_PASSWORD || '',
     adminSessionSecret: process.env.ADMIN_SESSION_SECRET || '',
-    cloudinaryCloudName: process.env.CLOUDINARY_CLOUD_NAME || '',
-    cloudinaryUploadPreset: process.env.CLOUDINARY_UPLOAD_PRESET || ''
+    imgbbApiKey: process.env.IMGBB_API_KEY || ''
   },
   app: {
     head: {

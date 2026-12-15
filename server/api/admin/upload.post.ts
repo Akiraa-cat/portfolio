@@ -52,44 +52,40 @@ export default defineEventHandler(async (event) => {
   }
 
   const config = useRuntimeConfig()
-  if (process.env.NODE_ENV === 'production') {
-    if (!config.cloudinaryCloudName || !config.cloudinaryUploadPreset) {
+  if (config.imgbbApiKey || process.env.NODE_ENV === 'production') {
+    if (!config.imgbbApiKey) {
       throw createError({
         statusCode: 503,
-        statusMessage:
-          'Cloudinary is not configured. Set CLOUDINARY_CLOUD_NAME and CLOUDINARY_UPLOAD_PRESET.'
+        statusMessage: 'ImgBB is not configured. Set IMGBB_API_KEY.'
       })
     }
 
     const uploadData = new FormData()
+    uploadData.append('image', file.data.toString('base64'))
     uploadData.append(
-      'file',
-      `data:${file.type || 'application/octet-stream'};base64,${file.data.toString('base64')}`
+      'name',
+      `${prefix || folder.replaceAll('/', '-')}-${randomUUID()}`
     )
-    uploadData.append('upload_preset', String(config.cloudinaryUploadPreset))
-    uploadData.append('folder', `portfolio/${folder}`)
-    uploadData.append('public_id', `${prefix || 'image'}-${randomUUID()}`)
 
     const response = await fetch(
-      `https://api.cloudinary.com/v1_1/${String(config.cloudinaryCloudName)}/image/upload`,
-      {
-        method: 'POST',
-        body: uploadData
-      }
+      `https://api.imgbb.com/1/upload?key=${encodeURIComponent(
+        String(config.imgbbApiKey)
+      )}`,
+      { method: 'POST', body: uploadData }
     )
     const result = (await response.json()) as {
-      secure_url?: string
-      error?: { message?: string }
+      data?: { url?: string }
+      error?: { message?: string; code?: number }
     }
-    if (!response.ok || !result.secure_url) {
+    if (!response.ok || !result.data?.url) {
       throw createError({
         statusCode: 502,
         statusMessage:
-          result.error?.message || 'Cloudinary rejected the image upload.'
+          result.error?.message || 'ImgBB rejected the image upload.'
       })
     }
 
-    return { path: result.secure_url }
+    return { path: result.data.url }
   }
 
   const publicRoot = resolve(process.cwd(), 'public')
