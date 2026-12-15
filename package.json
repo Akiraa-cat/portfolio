@@ -1,0 +1,33 @@
+{
+  "name": "portfolio-concept",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "nuxt dev",
+    "build": "nuxt build",
+    "generate": "nuxt generate",
+    "preview": "nuxt preview",
+    "postinstall": "nuxt prepare",
+    "typecheck": "vue-tsc --noEmit -p .nuxt/tsconfig.json",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "db:migrate": "node scripts/migrate.mjs",
+    "admin:password": "node scripts/admin-password.mjs"
+  },
+  "dependencies": {
+    "@neondatabase/serverless": "^1.0.2",
+    "gsap": "^3.13.0",
+    "lenis": "^1.3.15",
+    "nuxt": "^4.2.2",
+    "three": "^0.181.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "prettier": "^3.7.4",
+    "typescript": "^5.9.3",
+    "vue-tsc": "^3.1.5"
+  },
+  "engines": {
+    "node": ">=20.19.0"
+  }
+}
