@@ -51,6 +51,47 @@ export default defineEventHandler(async (event) => {
     })
   }
 
+  const config = useRuntimeConfig()
+  if (process.env.NODE_ENV === 'production') {
+    if (!config.cloudinaryCloudName || !config.cloudinaryUploadPreset) {
+      throw createError({
+        statusCode: 503,
+        statusMessage:
+          'Cloudinary is not configured. Set CLOUDINARY_CLOUD_NAME and CLOUDINARY_UPLOAD_PRESET.'
+      })
+    }
+
+    const uploadData = new FormData()
+    uploadData.append(
+      'file',
+      `data:${file.type || 'application/octet-stream'};base64,${file.data.toString('base64')}`
+    )
+    uploadData.append('upload_preset', String(config.cloudinaryUploadPreset))
+    uploadData.append('folder', `portfolio/${folder}`)
+    uploadData.append('public_id', `${prefix || 'image'}-${randomUUID()}`)
+
+    const response = await fetch(
+      `https://api.cloudinary.com/v1_1/${String(config.cloudinaryCloudName)}/image/upload`,
+      {
+        method: 'POST',
+        body: uploadData
+      }
+    )
+    const result = (await response.json()) as {
+      secure_url?: string
+      error?: { message?: string }
+    }
+    if (!response.ok || !result.secure_url) {
+      throw createError({
+        statusCode: 502,
+        statusMessage:
+          result.error?.message || 'Cloudinary rejected the image upload.'
+      })
+    }
+
+    return { path: result.secure_url }
+  }
+
   const publicRoot = resolve(process.cwd(), 'public')
   const destination = resolve(publicRoot, 'images', folder)
   if (relative(publicRoot, destination).startsWith('..')) {

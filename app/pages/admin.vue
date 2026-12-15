@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import '~/assets/admin.css'
 
 useHead({
@@ -21,6 +21,21 @@ const uploadInput = ref<HTMLInputElement>()
 const uploadFolder = ref('')
 const uploadPrefix = ref('')
 const uploadTarget = ref('')
+const cropModalOpen = ref(false)
+const cropCanvas = ref<HTMLCanvasElement>()
+const cropZoom = ref(1)
+const cropAspect = ref(4 / 3)
+const cropX = ref(0)
+const cropY = ref(0)
+let cropSourceImage: HTMLImageElement | null = null
+let cropObjectUrl = ''
+let cropFile: File | null = null
+let cropDragStart: {
+  x: number
+  y: number
+  offsetX: number
+  offsetY: number
+} | null = null
 
 const data = reactive<Record<ResourceName, any[]>>({
   projects: [],
@@ -238,31 +253,139 @@ function chooseUpload(folder: string, prefix: string, target: string) {
   uploadInput.value?.click()
 }
 
-async function uploadImage(event: Event) {
-  const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
-  if (!file) return
+function drawCrop() {
+  const canvas = cropCanvas.value
+  const image = cropSourceImage
+  if (!canvas || !image) return
 
+  const context = canvas.getContext('2d')
+  if (!context) return
+
+  const width = 1200
+  const height = Math.round(width / cropAspect.value)
+  canvas.width = width
+  canvas.height = height
+
+  const scale =
+    Math.max(width / image.naturalWidth, height / image.naturalHeight) *
+    cropZoom.value
+  const drawWidth = image.naturalWidth * scale
+  const drawHeight = image.naturalHeight * scale
+  const maxX = Math.max(0, (drawWidth - width) / 2)
+  const maxY = Math.max(0, (drawHeight - height) / 2)
+  const offsetX = Math.max(-maxX, Math.min(maxX, cropX.value))
+  const offsetY = Math.max(-maxY, Math.min(maxY, cropY.value))
+
+  context.clearRect(0, 0, width, height)
+  context.drawImage(
+    image,
+    (width - drawWidth) / 2 + offsetX,
+    (height - drawHeight) / 2 + offsetY,
+    drawWidth,
+    drawHeight
+  )
+}
+
+async function openCrop(file: File) {
+  cropFile = file
+  cropZoom.value = 1
+  cropX.value = 0
+  cropY.value = 0
+  cropAspect.value =
+    uploadFolder.value === 'film'
+      ? uploadPrefix.value === 'L'
+        ? 16 / 9
+        : 2 / 3
+      : 4 / 3
+  cropObjectUrl = URL.createObjectURL(file)
+  cropSourceImage = new Image()
+  cropSourceImage.onload = async () => {
+    cropModalOpen.value = true
+    await nextTick()
+    drawCrop()
+  }
+  cropSourceImage.src = cropObjectUrl
+}
+
+function closeCrop() {
+  cropModalOpen.value = false
+  cropFile = null
+  cropSourceImage = null
+  if (cropObjectUrl) URL.revokeObjectURL(cropObjectUrl)
+  cropObjectUrl = ''
+}
+
+function startCropDrag(event: PointerEvent) {
+  cropDragStart = {
+    x: event.clientX,
+    y: event.clientY,
+    offsetX: cropX.value,
+    offsetY: cropY.value
+  }
+  ;(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId)
+}
+
+function moveCrop(event: PointerEvent) {
+  if (!cropDragStart) return
+  cropX.value = cropDragStart.offsetX + event.clientX - cropDragStart.x
+  cropY.value = cropDragStart.offsetY + event.clientY - cropDragStart.y
+  drawCrop()
+}
+
+function endCropDrag() {
+  cropDragStart = null
+}
+
+async function uploadFile(file: File) {
   const formData = new FormData()
   formData.append('file', file)
   formData.append('folder', uploadFolder.value)
   formData.append('prefix', uploadPrefix.value)
 
+  const result = await api('/api/admin/upload', {
+    method: 'POST',
+    body: formData
+  })
+  const [resource, field] = uploadTarget.value.split('.')
+  if (!resource || !field || !(resource in forms)) {
+    throw new Error('Invalid upload target.')
+  }
+  forms[resource as ResourceName][field] = result.path
+  notice.value = `Uploaded to ${result.path}`
+}
+
+async function uploadImage(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+
   try {
-    const result = await api('/api/admin/upload', {
-      method: 'POST',
-      body: formData
-    })
-    const [resource, field] = uploadTarget.value.split('.')
-    if (!resource || !field || !(resource in forms)) {
-      throw new Error('Invalid upload target.')
-    }
-    forms[resource as ResourceName][field] = result.path
-    notice.value = `Uploaded to ${result.path}`
+    await openCrop(file)
   } catch (error) {
     notice.value = error instanceof Error ? error.message : 'Upload failed.'
   } finally {
     input.value = ''
+  }
+}
+
+async function applyCrop() {
+  const canvas = cropCanvas.value
+  if (!canvas || !cropFile) return
+
+  try {
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (result) =>
+          result ? resolve(result) : reject(new Error('Crop failed.')),
+        'image/jpeg',
+        0.92
+      )
+    })
+    const filename = cropFile.name.replace(/\.[^.]+$/, '.jpg')
+    await uploadFile(new File([blob], filename, { type: 'image/jpeg' }))
+    closeCrop()
+  } catch (error) {
+    notice.value = error instanceof Error ? error.message : 'Upload failed.'
   }
 }
 
@@ -378,6 +501,9 @@ onMounted(async () => {
                 Upload
               </button></label
             >
+            <div v-if="forms.projects.image_1" class="admin-image-preview">
+              <img :src="forms.projects.image_1" alt="Image 1 preview" />
+            </div>
             <label
               >Image 2 — URL or local path<input
                 v-model="forms.projects.image_2"
@@ -389,6 +515,9 @@ onMounted(async () => {
                 Upload
               </button></label
             >
+            <div v-if="forms.projects.image_2" class="admin-image-preview">
+              <img :src="forms.projects.image_2" alt="Image 2 preview" />
+            </div>
             <label
               >Image 3 — URL or local path<input
                 v-model="forms.projects.image_3"
@@ -400,6 +529,9 @@ onMounted(async () => {
                 Upload
               </button></label
             >
+            <div v-if="forms.projects.image_3" class="admin-image-preview">
+              <img :src="forms.projects.image_3" alt="Image 3 preview" />
+            </div>
             <label
               >Sort order<input
                 v-model.number="forms.projects.sort_order"
@@ -439,6 +571,15 @@ onMounted(async () => {
                 Upload L
               </button></label
             >
+            <div
+              v-if="forms.films.landscape_image"
+              class="admin-image-preview landscape"
+            >
+              <img
+                :src="forms.films.landscape_image"
+                alt="Landscape image preview"
+              />
+            </div>
             <label
               >Portrait image — URL or local path<input
                 v-model="forms.films.portrait_image"
@@ -451,6 +592,15 @@ onMounted(async () => {
                 Upload P
               </button></label
             >
+            <div
+              v-if="forms.films.portrait_image"
+              class="admin-image-preview portrait"
+            >
+              <img
+                :src="forms.films.portrait_image"
+                alt="Portrait image preview"
+              />
+            </div>
             <label
               >Sort order<input
                 v-model.number="forms.films.sort_order"
@@ -479,6 +629,12 @@ onMounted(async () => {
                 Upload
               </button></label
             >
+            <div v-if="forms.certificates.image" class="admin-image-preview">
+              <img
+                :src="forms.certificates.image"
+                alt="Certificate image preview"
+              />
+            </div>
             <label
               >Sort order<input
                 v-model.number="forms.certificates.sort_order"
@@ -548,6 +704,9 @@ onMounted(async () => {
                 Upload
               </button></label
             >
+            <div v-if="forms.galleries.image" class="admin-image-preview">
+              <img :src="forms.galleries.image" alt="Gallery image preview" />
+            </div>
             <label
               >Height<input
                 v-model.number="forms.galleries.height"
@@ -605,5 +764,48 @@ onMounted(async () => {
         </section>
       </div>
     </section>
+    <div
+      v-if="cropModalOpen"
+      class="admin-crop-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="crop-title"
+    >
+      <div class="admin-crop-card">
+        <div class="admin-crop-header">
+          <div>
+            <p class="admin-eyebrow">Image editor</p>
+            <h2 id="crop-title">Crop and preview</h2>
+          </div>
+          <button type="button" @click="closeCrop">Close</button>
+        </div>
+        <canvas
+          ref="cropCanvas"
+          :style="{ aspectRatio: cropAspect }"
+          @pointerdown="startCropDrag"
+          @pointermove="moveCrop"
+          @pointerup="endCropDrag"
+          @pointercancel="endCropDrag"
+        />
+        <label class="admin-crop-zoom">
+          Zoom
+          <input
+            v-model.number="cropZoom"
+            type="range"
+            min="1"
+            max="3"
+            step="0.01"
+            @input="drawCrop"
+          />
+        </label>
+        <p>Drag the image to reposition it before uploading.</p>
+        <div class="admin-crop-actions">
+          <button type="button" @click="closeCrop">Cancel</button>
+          <button type="button" class="admin-primary" @click="applyCrop">
+            Apply crop and upload
+          </button>
+        </div>
+      </div>
+    </div>
   </main>
 </template>

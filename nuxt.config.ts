@@ -11,7 +11,9 @@ export default defineNuxtConfig({
     spotifyRefreshToken: process.env.SPOTIFY_REFRESH_TOKEN || '',
     databaseUrl: process.env.DATABASE_URL || '',
     adminPassword: process.env.ADMIN_PASSWORD || '',
-    adminSessionSecret: process.env.ADMIN_SESSION_SECRET || ''
+    adminSessionSecret: process.env.ADMIN_SESSION_SECRET || '',
+    cloudinaryCloudName: process.env.CLOUDINARY_CLOUD_NAME || '',
+    cloudinaryUploadPreset: process.env.CLOUDINARY_UPLOAD_PRESET || ''
   },
   app: {
     head: {

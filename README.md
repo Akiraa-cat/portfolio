@@ -54,6 +54,20 @@ Film uploads automatically use `L-` or `P-` prefixes. Vercel's filesystem is
 ephemeral, so use repository-managed files for production images; database paths
 can still point to those files in `public/images`.
 
+## Production image storage
+
+For persistent uploads on Vercel, create an unsigned Cloudinary upload preset and
+configure:
+
+```env
+CLOUDINARY_CLOUD_NAME=...
+CLOUDINARY_UPLOAD_PRESET=...
+```
+
+The admin upload endpoint sends files to Cloudinary in production and stores the
+returned secure URL in Neon. Local development falls back to `public/images`.
+External HTTPS image URLs can also be pasted directly without uploading.
+
 ## Vercel
 
 Import the repository in Vercel and configure these environment variables:
