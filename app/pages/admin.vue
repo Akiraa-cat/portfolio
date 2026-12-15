@@ -30,9 +30,18 @@ const uploadPrefix = ref('')
 const uploadTarget = ref('')
 const cropModalOpen = ref(false)
 const cropSaving = ref(false)
+const cropProgress = ref<'processing' | 'uploading'>('processing')
 const cropStage = ref<HTMLDivElement>()
 const cropImageAspect = ref(4 / 3)
 const cropImageSrc = ref('')
+const editorModalOpen = ref(false)
+const deleteTarget = ref<{
+  resource: ResourceName
+  id: string
+  label: string
+} | null>(null)
+const deleting = ref(false)
+const deleteError = ref('')
 const cropRect = reactive({ x: 0.06, y: 0.06, width: 0.88, height: 0.88 })
 let cropSourceImage: HTMLImageElement | null = null
 let cropObjectUrl = ''
@@ -273,7 +282,13 @@ function reset(resource: ResourceName) {
 function edit(resource: ResourceName, item: Record<string, any>) {
   activeTab.value = resource
   Object.assign(forms[resource], item)
-  window.scrollTo({ top: 0, behavior: 'smooth' })
+  editorModalOpen.value = true
+}
+
+function closeEditor() {
+  if (!editorModalOpen.value) return
+  reset(activeTab.value)
+  editorModalOpen.value = false
 }
 
 async function save(resource: ResourceName) {
@@ -285,21 +300,49 @@ async function save(resource: ResourceName) {
     })
     notice.value = 'Saved successfully.'
     reset(resource)
+    editorModalOpen.value = false
     await loadData()
   } catch (error) {
     notice.value = error instanceof Error ? error.message : 'Save failed.'
   }
 }
 
-async function remove(resource: ResourceName, id: string) {
-  if (!window.confirm('Delete this item?')) return
+function requestDelete(resource: ResourceName, item: Record<string, any>) {
+  deleteError.value = ''
+  deleteTarget.value = {
+    resource,
+    id: item.id,
+    label: item.title || item.name || item.category_name || 'this item'
+  }
+}
+
+function cancelDelete() {
+  if (deleting.value) return
+  deleteTarget.value = null
+  deleteError.value = ''
+}
+
+async function confirmDelete() {
+  const target = deleteTarget.value
+  if (!target || deleting.value) return
+
+  deleting.value = true
   try {
-    await api(`/api/admin/${resource}?id=${encodeURIComponent(id)}`, {
-      method: 'DELETE'
-    })
+    await api(
+      `/api/admin/${target.resource}?id=${encodeURIComponent(target.id)}`,
+      {
+        method: 'DELETE'
+      }
+    )
+    deleteTarget.value = null
+    deleteError.value = ''
+    notice.value = 'Deleted successfully.'
     await loadData()
   } catch (error) {
-    notice.value = error instanceof Error ? error.message : 'Delete failed.'
+    deleteError.value =
+      error instanceof Error ? error.message : 'Delete failed.'
+  } finally {
+    deleting.value = false
   }
 }
 
@@ -327,6 +370,7 @@ async function openCropSource(source: string, file: File | null = null) {
   cropObjectUrl = ''
   cropImageSrc.value = ''
   cropSaving.value = false
+  cropProgress.value = 'processing'
   cropFile = file
   Object.assign(cropRect, { x: 0.06, y: 0.06, width: 0.88, height: 0.88 })
   let imageSource = ''
@@ -405,6 +449,7 @@ function openCrop(file: File) {
 function closeCrop() {
   cropModalOpen.value = false
   cropSaving.value = false
+  cropProgress.value = 'processing'
   cropFile = null
   cropSourceImage = null
   cropDragStart = null
@@ -536,6 +581,7 @@ async function applyCrop() {
   if (!image || cropSaving.value) return
 
   cropSaving.value = true
+  cropProgress.value = 'processing'
   try {
     const sourceX = cropRect.x * image.naturalWidth
     const sourceY = cropRect.y * image.naturalHeight
@@ -566,6 +612,7 @@ async function applyCrop() {
         0.92
       )
     })
+    cropProgress.value = 'uploading'
     const filename = (cropFile?.name || 'cropped-image.jpg').replace(
       /\.[^.]+$/,
       '.jpg'
@@ -652,16 +699,44 @@ onMounted(async () => {
       <div v-if="loading" class="admin-loading">Loading content...</div>
 
       <div v-else class="admin-workspace">
-        <section class="admin-editor">
+        <div
+          v-if="editorModalOpen"
+          class="admin-editor-backdrop"
+          @click.self="closeEditor"
+        />
+        <section
+          class="admin-editor"
+          :class="{ 'admin-editor-modal': editorModalOpen }"
+          :aria-modal="editorModalOpen ? 'true' : undefined"
+          :role="editorModalOpen ? 'dialog' : undefined"
+          :aria-labelledby="editorModalOpen ? 'editor-title' : undefined"
+        >
           <div class="admin-section-title">
-            <h2>
-              {{
-                activeTab === 'galleries'
-                  ? 'Gallery item'
-                  : activeTab.slice(0, -1)
-              }}
-            </h2>
-            <button type="button" @click="reset(activeTab)">Clear</button>
+            <div>
+              <p v-if="editorModalOpen" class="admin-eyebrow">Editing</p>
+              <h2 :id="editorModalOpen ? 'editor-title' : undefined">
+                {{
+                  activeTab === 'galleries'
+                    ? 'Gallery item'
+                    : activeTab.slice(0, -1)
+                }}
+              </h2>
+            </div>
+            <div class="admin-section-actions">
+              <button type="button" @click="reset(activeTab)">Clear</button>
+              <button
+                v-if="editorModalOpen"
+                type="button"
+                class="admin-modal-close"
+                aria-label="Cancel edit"
+                title="Cancel edit"
+                @click="closeEditor"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="m6 6 12 12M18 6 6 18" />
+                </svg>
+              </button>
+            </div>
           </div>
 
           <form
@@ -1058,8 +1133,18 @@ onMounted(async () => {
             class="admin-item"
           >
             <img
-              v-if="item.image || item.image_1 || item.portrait_image"
-              :src="item.image || item.image_1 || item.portrait_image"
+              v-if="
+                item.image ||
+                item.image_1 ||
+                item.landscape_image ||
+                item.portrait_image
+              "
+              :src="
+                item.image ||
+                item.image_1 ||
+                item.landscape_image ||
+                item.portrait_image
+              "
               alt=""
             />
             <div>
@@ -1077,7 +1162,7 @@ onMounted(async () => {
             </div>
             <div class="admin-item-actions">
               <button type="button" @click="edit(activeTab, item)">Edit</button>
-              <button type="button" @click="remove(activeTab, item.id)">
+              <button type="button" @click="requestDelete(activeTab, item)">
                 Delete
               </button>
             </div>
@@ -1085,6 +1170,56 @@ onMounted(async () => {
         </section>
       </div>
     </section>
+    <div
+      v-if="deleteTarget"
+      class="admin-dialog-backdrop"
+      role="presentation"
+      @click.self="cancelDelete"
+    >
+      <section
+        class="admin-confirm-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="delete-title"
+        aria-describedby="delete-description"
+      >
+        <div class="admin-confirm-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24">
+            <path d="M12 3 2.8 20h18.4L12 3Z" />
+            <path d="M12 9v5m0 3h.01" />
+          </svg>
+        </div>
+        <p class="admin-eyebrow">Please confirm</p>
+        <h2 id="delete-title">Delete this item?</h2>
+        <p id="delete-description">
+          “{{ deleteTarget.label }}” will be permanently removed.
+        </p>
+        <p v-if="deleteError" class="admin-error">{{ deleteError }}</p>
+        <div class="admin-confirm-actions">
+          <button
+            type="button"
+            class="admin-confirm-cancel"
+            :disabled="deleting"
+            @click="cancelDelete"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="admin-confirm-delete"
+            :disabled="deleting"
+            @click="confirmDelete"
+          >
+            <span
+              v-if="deleting"
+              class="admin-button-spinner"
+              aria-hidden="true"
+            />
+            {{ deleting ? 'Deleting...' : 'Delete' }}
+          </button>
+        </div>
+      </section>
+    </div>
     <div
       v-if="cropModalOpen"
       class="admin-crop-modal"
@@ -1172,7 +1307,13 @@ onMounted(async () => {
             aria-live="polite"
           >
             <span class="admin-crop-spinner" aria-hidden="true" />
-            <span>Saving crop...</span>
+            <span>
+              {{
+                cropProgress === 'uploading'
+                  ? 'Uploading image...'
+                  : 'Preparing crop...'
+              }}
+            </span>
           </div>
         </div>
         <div class="admin-crop-actions">
@@ -1192,7 +1333,13 @@ onMounted(async () => {
             type="button"
             class="crop-done"
             aria-label="Finish crop"
-            :title="cropSaving ? 'Saving crop' : 'Done'"
+            :title="
+              cropSaving
+                ? cropProgress === 'uploading'
+                  ? 'Uploading image'
+                  : 'Preparing crop'
+                : 'Done'
+            "
             :disabled="cropSaving"
             @click="applyCrop"
           >

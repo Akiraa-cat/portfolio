@@ -205,6 +205,47 @@
   justify-content: space-between;
   gap: 1rem;
 }
+.admin-section-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.admin-editor-backdrop,
+.admin-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  backdrop-filter: blur(10px);
+}
+.admin-editor-backdrop {
+  z-index: 90;
+  background: rgba(0, 0, 0, 0.72);
+}
+.admin-editor.admin-editor-modal {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  z-index: 91;
+  width: min(620px, calc(100vw - 2rem));
+  max-height: 90vh;
+  overflow-y: auto;
+  transform: translate(-50%, -50%);
+  box-shadow: 0 30px 100px rgba(0, 0, 0, 0.7);
+}
+.admin-modal-close {
+  display: grid;
+  width: 38px;
+  height: 38px;
+  place-items: center;
+  padding: 0 !important;
+}
+.admin-modal-close svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-width: 1.8;
+}
 
 .admin-section-title h2,
 .admin-list h2 {
@@ -515,6 +556,90 @@
   color: #ff5f5f;
 }
 
+.admin-dialog-backdrop {
+  z-index: 120;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background: rgba(0, 0, 0, 0.76);
+}
+.admin-confirm-dialog {
+  width: min(430px, 100%);
+  padding: 1.6rem;
+  border: 1px solid var(--admin-border);
+  border-radius: 18px;
+  background: var(--admin-panel);
+  box-shadow: 0 28px 90px rgba(0, 0, 0, 0.7);
+}
+.admin-confirm-icon {
+  display: grid;
+  width: 48px;
+  height: 48px;
+  margin-bottom: 1rem;
+  place-items: center;
+  border: 1px solid rgba(255, 95, 95, 0.35);
+  border-radius: 15px;
+  background: rgba(255, 95, 95, 0.1);
+  color: #ff7373;
+}
+.admin-confirm-icon svg {
+  width: 25px;
+  height: 25px;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.7;
+}
+.admin-confirm-dialog h2 {
+  margin: 0.35rem 0 0.5rem;
+  font-family: 'Montserrat', sans-serif;
+}
+.admin-confirm-dialog > p:not(.admin-eyebrow, .admin-error) {
+  color: var(--admin-muted);
+  font-size: 0.88rem;
+  overflow-wrap: anywhere;
+}
+.admin-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.65rem;
+  margin-top: 1.4rem;
+}
+.admin-confirm-actions button {
+  display: inline-flex;
+  min-height: 42px;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 0.6rem 0.9rem;
+  border: 1px solid var(--admin-border);
+  border-radius: 9px;
+  background: transparent;
+  color: #e8ecf5;
+  font:
+    700 0.76rem 'Montserrat',
+    sans-serif;
+  cursor: pointer;
+}
+.admin-confirm-actions .admin-confirm-delete {
+  border-color: #ff5f5f;
+  background: #ff5f5f;
+  color: #190606;
+}
+.admin-confirm-actions button:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+.admin-button-spinner {
+  width: 15px;
+  height: 15px;
+  border: 2px solid rgba(25, 6, 6, 0.25);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: admin-crop-spin 0.75s linear infinite;
+}
+
 .admin-error {
   color: #ff7a7a !important;
 }
@@ -542,6 +667,23 @@
   }
   .admin-item-actions {
     grid-column: 1 / -1;
+  }
+  .admin-editor.admin-editor-modal {
+    top: auto;
+    bottom: 0;
+    left: 0;
+    width: 100%;
+    max-height: 92vh;
+    padding-bottom: max(1.4rem, env(safe-area-inset-bottom));
+    transform: none;
+    border-radius: 20px 20px 0 0;
+  }
+  .admin-confirm-dialog {
+    align-self: end;
+    width: calc(100% + 2rem);
+    margin: 0 -1rem -1rem;
+    padding: 1.4rem 1.2rem max(1.4rem, env(safe-area-inset-bottom));
+    border-radius: 20px 20px 0 0;
   }
   .admin-crop-actions button {
     width: 48px;
