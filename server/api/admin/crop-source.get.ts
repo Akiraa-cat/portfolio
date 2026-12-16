@@ -5,7 +5,16 @@ const allowedHosts = new Set([
   'i.ibb.co',
   'images.pexels.com',
   'cdn.pixabay.com',
-  'res.cloudinary.com'
+  'res.cloudinary.com',
+  'image.tmdb.org',
+  'media.themoviedb.org',
+  'm.media-amazon.com',
+  'images-na.ssl-images-amazon.com',
+  'i.ytimg.com',
+  'lh3.googleusercontent.com',
+  'pbs.twimg.com',
+  'cdn.shopify.com',
+  'upload.wikimedia.org'
 ])
 
 const allowedContentTypes = new Set([
@@ -51,38 +60,68 @@ export default defineEventHandler(async (event) => {
     })
   }
 
-  let response: Response
-  try {
-    response = await fetch(imageUrl, {
-      headers: { Accept: [...allowedContentTypes].join(', ') },
-      redirect: 'manual',
-      signal: AbortSignal.timeout(10000)
-    })
-  } catch (error) {
+  let response: Response | undefined
+  for (let redirectCount = 0; redirectCount <= 3; redirectCount += 1) {
+    try {
+      response = await fetch(imageUrl, {
+        headers: { Accept: [...allowedContentTypes].join(', ') },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(10000)
+      })
+    } catch (error) {
+      throw createError({
+        statusCode: 502,
+        statusMessage:
+          error instanceof Error
+            ? `Could not fetch the image: ${error.message}`
+            : 'Could not fetch the image.'
+      })
+    }
+
+    if (response.status < 300 || response.status >= 400) break
+    const location = response.headers.get('location')
+    if (!location || redirectCount === 3) {
+      throw createError({
+        statusCode: 400,
+        statusMessage:
+          'The image URL redirects too many times. Use a direct image URL.'
+      })
+    }
+
+    let redirectedUrl: URL
+    try {
+      redirectedUrl = new URL(location, imageUrl)
+    } catch {
+      throw createError({
+        statusCode: 400,
+        statusMessage: 'The image source returned an invalid redirect.'
+      })
+    }
+
+    if (
+      redirectedUrl.protocol !== 'https:' ||
+      redirectedUrl.username ||
+      redirectedUrl.password ||
+      redirectedUrl.port ||
+      !allowedHosts.has(redirectedUrl.hostname.toLowerCase())
+    ) {
+      throw createError({
+        statusCode: 400,
+        statusMessage:
+          'The image URL redirects to an unsupported host. Use a direct image URL.'
+      })
+    }
+    imageUrl = redirectedUrl
+  }
+  const imageResponse = response
+  if (!imageResponse?.ok || !imageResponse.body) {
     throw createError({
       statusCode: 502,
-      statusMessage:
-        error instanceof Error
-          ? `Could not fetch the image: ${error.message}`
-          : 'Could not fetch the image.'
+      statusMessage: `The image source returned HTTP ${imageResponse?.status ?? 'an unknown status'}.`
     })
   }
 
-  if (response.status >= 300 && response.status < 400) {
-    throw createError({
-      statusCode: 400,
-      statusMessage:
-        'The image URL redirects. Use the final, direct image URL instead.'
-    })
-  }
-  if (!response.ok || !response.body) {
-    throw createError({
-      statusCode: 502,
-      statusMessage: `The image source returned HTTP ${response.status}.`
-    })
-  }
-
-  const contentType = response.headers
+  const contentType = imageResponse.headers
     .get('content-type')
     ?.split(';')[0]
     ?.trim()
@@ -94,7 +133,7 @@ export default defineEventHandler(async (event) => {
     })
   }
 
-  const contentLength = Number(response.headers.get('content-length'))
+  const contentLength = Number(imageResponse.headers.get('content-length'))
   if (Number.isFinite(contentLength) && contentLength > maxImageSize) {
     throw createError({
       statusCode: 413,
@@ -102,7 +141,7 @@ export default defineEventHandler(async (event) => {
     })
   }
 
-  const reader = response.body.getReader()
+  const reader = imageResponse.body.getReader()
   const chunks: Uint8Array[] = []
   let totalSize = 0
   while (true) {

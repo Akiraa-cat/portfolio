@@ -2,6 +2,7 @@
 import {
   computed,
   nextTick,
+  onBeforeUnmount,
   onMounted,
   reactive,
   ref,
@@ -16,24 +17,35 @@ useHead({
 
 type ResourceName =
   'projects' | 'films' | 'certificates' | 'galleries' | 'gallery-categories'
+type ToastType = 'loading' | 'success' | 'error'
 
 const authenticated = ref(false)
 const authChecked = ref(false)
 const password = ref('')
-const loginError = ref('')
+const loginLoading = ref(false)
+const logoutLoading = ref(false)
 const activeTab = ref<ResourceName>('projects')
 const loading = ref(false)
-const notice = ref('')
+const toast = ref<{ id: number; type: ToastType; message: string } | null>(null)
 const uploadInput = ref<HTMLInputElement>()
 const uploadFolder = ref('')
 const uploadPrefix = ref('')
 const uploadTarget = ref('')
 const cropModalOpen = ref(false)
 const cropSaving = ref(false)
-const cropProgress = ref<'processing' | 'uploading'>('processing')
 const cropStage = ref<HTMLDivElement>()
 const cropImageAspect = ref(4 / 3)
 const cropImageSrc = ref('')
+const cropImageFit = ref<'full' | 'fit'>('fit')
+const cropImageScale = ref(1)
+const cropImagePan = reactive({ x: 0, y: 0 })
+const savingResource = ref<ResourceName | null>(null)
+const pendingImages = reactive<
+  Record<
+    string,
+    { file: File; previewUrl: string; folder: string; prefix: string }
+  >
+>({})
 const editorModalOpen = ref(false)
 const deleteTarget = ref<{
   resource: ResourceName
@@ -41,11 +53,13 @@ const deleteTarget = ref<{
   label: string
 } | null>(null)
 const deleting = ref(false)
-const deleteError = ref('')
 const cropRect = reactive({ x: 0.06, y: 0.06, width: 0.88, height: 0.88 })
 let cropSourceImage: HTMLImageElement | null = null
 let cropObjectUrl = ''
 let cropFile: File | null = null
+const cropPendingPreviewUrl = ref('')
+let toastTimer: ReturnType<typeof setTimeout> | null = null
+let toastId = 0
 type CropHandle =
   | 'top-left'
   | 'top'
@@ -59,12 +73,15 @@ type CropHandle =
 type CropRect = { x: number; y: number; width: number; height: number }
 
 let cropDragStart: {
+  mode: 'resize' | 'pan'
   pointerX: number
   pointerY: number
   boundsWidth: number
   boundsHeight: number
-  handle: CropHandle
+  handle?: CropHandle
   rect: CropRect
+  panX: number
+  panY: number
 } | null = null
 const cropHandles: CropHandle[] = [
   'top-left',
@@ -170,6 +187,33 @@ const selectedGalleryCategory = computed(
     ) || null
 )
 
+function showToast(message: string, type: ToastType = 'success') {
+  if (toastTimer) clearTimeout(toastTimer)
+  toast.value = { id: ++toastId, type, message }
+
+  if (type !== 'loading') {
+    toastTimer = setTimeout(
+      () => {
+        toast.value = null
+        toastTimer = null
+      },
+      type === 'error' ? 6500 : 3500
+    )
+  } else {
+    toastTimer = null
+  }
+}
+
+function dismissToast() {
+  if (toastTimer) clearTimeout(toastTimer)
+  toastTimer = null
+  toast.value = null
+}
+
+function errorMessage(error: unknown, fallback: string) {
+  return error instanceof Error ? error.message : fallback
+}
+
 async function api(path: string, options: RequestInit = {}) {
   const response = await fetch(path, {
     credentials: 'same-origin',
@@ -202,7 +246,9 @@ async function checkSession() {
 }
 
 async function login() {
-  loginError.value = ''
+  if (loginLoading.value) return
+  loginLoading.value = true
+  showToast('Signing in...', 'loading')
   try {
     await api('/api/admin/login', {
       method: 'POST',
@@ -212,23 +258,41 @@ async function login() {
     password.value = ''
     await loadData()
   } catch (error) {
-    loginError.value = error instanceof Error ? error.message : 'Login failed.'
+    showToast(errorMessage(error, 'Login failed.'), 'error')
+  } finally {
+    loginLoading.value = false
   }
 }
 
 async function logout() {
-  await api('/api/admin/logout', { method: 'POST', body: '{}' })
-  authenticated.value = false
+  if (logoutLoading.value || loading.value) return
+  logoutLoading.value = true
+  showToast('Signing out...', 'loading')
+  try {
+    await api('/api/admin/logout', { method: 'POST', body: '{}' })
+    authenticated.value = false
+    showToast('Signed out.', 'success')
+  } catch (error) {
+    showToast(errorMessage(error, 'Could not sign out.'), 'error')
+  } finally {
+    logoutLoading.value = false
+  }
 }
 
-async function loadData() {
+async function loadData(): Promise<boolean> {
   loading.value = true
+  showToast('Loading portfolio content...', 'loading')
   try {
     await Promise.all(
       tabs.map(async ({ key }) => {
         data[key] = await api(`/api/admin/${key}`)
       })
     )
+    showToast('Content loaded.', 'success')
+    return true
+  } catch (error) {
+    showToast(errorMessage(error, 'Could not load portfolio content.'), 'error')
+    return false
   } finally {
     loading.value = false
   }
@@ -277,38 +341,103 @@ function reset(resource: ResourceName) {
     }
   }
   Object.assign(forms[resource], defaults[resource])
+  discardPendingImages(resource)
+}
+
+function clearForm(resource: ResourceName) {
+  reset(resource)
+  showToast('Form cleared.', 'success')
+}
+
+function pendingImageKey(resource: ResourceName, field: string) {
+  return `${resource}.${field}`
+}
+
+function previewImage(resource: ResourceName, field: string) {
+  return (
+    pendingImages[pendingImageKey(resource, field)]?.previewUrl ||
+    forms[resource][field]
+  )
+}
+
+function discardPendingImages(resource: ResourceName) {
+  for (const [key, pending] of Object.entries(pendingImages)) {
+    if (key.startsWith(`${resource}.`)) {
+      URL.revokeObjectURL(pending.previewUrl)
+      delete pendingImages[key]
+    }
+  }
+}
+
+function clearPendingImage(resource: ResourceName, field: string) {
+  const key = pendingImageKey(resource, field)
+  const pending = pendingImages[key]
+  if (!pending) return
+  URL.revokeObjectURL(pending.previewUrl)
+  delete pendingImages[key]
 }
 
 function edit(resource: ResourceName, item: Record<string, any>) {
+  if (savingResource.value) return
+  discardPendingImages(resource)
   activeTab.value = resource
   Object.assign(forms[resource], item)
   editorModalOpen.value = true
+  showToast('Item opened for editing.', 'success')
 }
 
 function closeEditor() {
-  if (!editorModalOpen.value) return
+  if (!editorModalOpen.value || savingResource.value) return
   reset(activeTab.value)
   editorModalOpen.value = false
+  showToast('Editing cancelled.', 'success')
 }
 
 async function save(resource: ResourceName) {
-  notice.value = ''
+  if (savingResource.value) return
+  savingResource.value = resource
+  showToast('Saving item...', 'loading')
   try {
+    const payload = { ...forms[resource] }
+    const pending = Object.entries(pendingImages).filter(([key]) =>
+      key.startsWith(`${resource}.`)
+    )
+
+    for (const [index, [key, image]] of pending.entries()) {
+      const field = key.slice(resource.length + 1)
+      showToast(
+        `Uploading image ${index + 1} of ${pending.length}...`,
+        'loading'
+      )
+      const path = await uploadFile(image.file, image.folder, image.prefix)
+      payload[field] = path
+      forms[resource][field] = path
+      if (pendingImages[key] === image) {
+        URL.revokeObjectURL(image.previewUrl)
+        delete pendingImages[key]
+      }
+    }
+
+    showToast('Saving item details...', 'loading')
     await api(`/api/admin/${resource}`, {
       method: 'POST',
-      body: JSON.stringify(forms[resource])
+      body: JSON.stringify(payload)
     })
-    notice.value = 'Saved successfully.'
     reset(resource)
     editorModalOpen.value = false
-    await loadData()
+    if (await loadData()) {
+      showToast('Saved successfully.', 'success')
+    } else {
+      showToast('Saved, but the list could not be refreshed.', 'error')
+    }
   } catch (error) {
-    notice.value = error instanceof Error ? error.message : 'Save failed.'
+    showToast(errorMessage(error, 'Save failed.'), 'error')
+  } finally {
+    savingResource.value = null
   }
 }
 
 function requestDelete(resource: ResourceName, item: Record<string, any>) {
-  deleteError.value = ''
   deleteTarget.value = {
     resource,
     id: item.id,
@@ -319,7 +448,7 @@ function requestDelete(resource: ResourceName, item: Record<string, any>) {
 function cancelDelete() {
   if (deleting.value) return
   deleteTarget.value = null
-  deleteError.value = ''
+  showToast('Deletion cancelled.', 'success')
 }
 
 async function confirmDelete() {
@@ -327,6 +456,7 @@ async function confirmDelete() {
   if (!target || deleting.value) return
 
   deleting.value = true
+  showToast('Deleting item...', 'loading')
   try {
     await api(
       `/api/admin/${target.resource}?id=${encodeURIComponent(target.id)}`,
@@ -335,44 +465,90 @@ async function confirmDelete() {
       }
     )
     deleteTarget.value = null
-    deleteError.value = ''
-    notice.value = 'Deleted successfully.'
-    await loadData()
+    if (await loadData()) {
+      showToast('Deleted successfully.', 'success')
+    } else {
+      showToast('Deleted, but the list could not be refreshed.', 'error')
+    }
   } catch (error) {
-    deleteError.value =
-      error instanceof Error ? error.message : 'Delete failed.'
+    showToast(errorMessage(error, 'Delete failed.'), 'error')
   } finally {
     deleting.value = false
   }
 }
 
 function chooseUpload(folder: string, prefix: string, target: string) {
+  if (savingResource.value) return
   uploadFolder.value = folder
   uploadPrefix.value = prefix
   uploadTarget.value = target
+  cropPendingPreviewUrl.value = target
   uploadInput.value?.click()
 }
 
 function editPreviewCrop(
-  source: string,
+  resource: ResourceName,
+  field: string,
   folder: string,
-  prefix: string,
-  target: string
+  prefix: string
 ) {
+  if (savingResource.value) return
   uploadFolder.value = folder
   uploadPrefix.value = prefix
-  uploadTarget.value = target
-  openCropSource(source)
+  uploadTarget.value = pendingImageKey(resource, field)
+  cropPendingPreviewUrl.value = uploadTarget.value
+  const pending = pendingImages[uploadTarget.value]
+  openCropSource(pending?.previewUrl || forms[resource][field], pending?.file)
+}
+
+function cropAspectForTarget() {
+  if (uploadFolder.value === 'film') {
+    return uploadPrefix.value === 'L' ? 16 / 9 : 2 / 3
+  }
+  return 4 / 3
+}
+
+function cropImageStyle(): CSSProperties {
+  const size = `${cropImageScale.value * 100}%`
+  return {
+    width: size,
+    height: size,
+    left: `calc(50% + ${cropImagePan.x * 100}%)`,
+    top: `calc(50% + ${cropImagePan.y * 100}%)`
+  }
+}
+
+function initializeCropFrame(image: HTMLImageElement) {
+  const sourceAspect = image.naturalWidth / image.naturalHeight
+  const targetAspect = cropAspectForTarget()
+  let width = 1
+  let height = 1
+
+  if (targetAspect > sourceAspect) height = sourceAspect / targetAspect
+  else width = targetAspect / sourceAspect
+
+  Object.assign(cropRect, {
+    x: (1 - width) / 2,
+    y: (1 - height) / 2,
+    width,
+    height
+  })
+  cropImageScale.value = Math.max(width, height)
+  cropImageFit.value = 'fit'
+  cropImagePan.x = 0
+  cropImagePan.y = 0
 }
 
 async function openCropSource(source: string, file: File | null = null) {
+  showToast('Preparing image for crop...', 'loading')
   if (cropObjectUrl) URL.revokeObjectURL(cropObjectUrl)
   cropObjectUrl = ''
   cropImageSrc.value = ''
   cropSaving.value = false
-  cropProgress.value = 'processing'
   cropFile = file
-  Object.assign(cropRect, { x: 0.06, y: 0.06, width: 0.88, height: 0.88 })
+  if (!cropPendingPreviewUrl.value) {
+    cropPendingPreviewUrl.value = uploadTarget.value
+  }
   let imageSource = ''
   let loadCrossOrigin = false
   try {
@@ -396,10 +572,18 @@ async function openCropSource(source: string, file: File | null = null) {
           const payload = (await response.json().catch(() => ({}))) as {
             statusMessage?: string
           }
+          if (response.status === 401 || response.status === 403) {
+            throw new Error(
+              payload.statusMessage || 'Admin authentication expired.'
+            )
+          }
+          if (response.status === 413) {
+            throw new Error(payload.statusMessage || 'Image exceeds 8 MB.')
+          }
           if (
-            response.status === 400 &&
-            payload.statusMessage ===
-              'This image host is not supported for cropping.'
+            response.status === 400 ||
+            response.status === 415 ||
+            response.status === 502
           ) {
             imageSource = imageUrl.href
             loadCrossOrigin = true
@@ -416,46 +600,73 @@ async function openCropSource(source: string, file: File | null = null) {
     }
   } catch (error) {
     cropFile = null
-    notice.value =
-      error instanceof Error
-        ? error.message
-        : 'Could not load this image for cropping.'
+    showToast(
+      errorMessage(error, 'Could not load image for cropping.'),
+      'error'
+    )
     return
   }
 
   cropImageSrc.value = imageSource
   const image = new Image()
   cropSourceImage = image
-  image.onload = async () => {
+  if (loadCrossOrigin) image.crossOrigin = 'anonymous'
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      image.onload = () => resolve()
+      image.onerror = () =>
+        reject(
+          new Error(
+            'Could not load this image for cropping. Use a direct image URL that allows access, or upload the image file.'
+          )
+        )
+      image.src = imageSource
+    })
     if (cropSourceImage !== image) return
     cropImageAspect.value = image.naturalWidth / image.naturalHeight
+    initializeCropFrame(image)
     cropModalOpen.value = true
     await nextTick()
+    showToast('Image ready to crop.', 'success')
+  } catch (error) {
+    if (cropSourceImage === image) closeCrop()
+    showToast(
+      errorMessage(error, 'Could not load image for cropping.'),
+      'error'
+    )
   }
-  image.onerror = () => {
-    if (cropSourceImage !== image) return
-    closeCrop()
-    notice.value =
-      'Could not load this image for cropping. Use an HTTP(S) image URL that allows CORS, or upload the image file.'
-  }
-  if (loadCrossOrigin) image.crossOrigin = 'anonymous'
-  image.src = imageSource
 }
 
 function openCrop(file: File) {
-  openCropSource('', file)
+  return openCropSource('', file)
 }
 
 function closeCrop() {
   cropModalOpen.value = false
   cropSaving.value = false
-  cropProgress.value = 'processing'
   cropFile = null
   cropSourceImage = null
   cropDragStart = null
   if (cropObjectUrl) URL.revokeObjectURL(cropObjectUrl)
   cropObjectUrl = ''
   cropImageSrc.value = ''
+  cropPendingPreviewUrl.value = ''
+}
+
+function cancelCrop() {
+  closeCrop()
+  showToast('Crop cancelled.', 'success')
+}
+
+function setCropImageFit(fit: 'full' | 'fit') {
+  cropImageFit.value = fit
+  cropImageScale.value =
+    fit === 'fit'
+      ? Math.max(cropRect.width, cropRect.height)
+      : Math.min(cropRect.width, cropRect.height)
+  cropImagePan.x = 0
+  cropImagePan.y = 0
 }
 
 function cropHandleStyle(handle: CropHandle): CSSProperties {
@@ -495,14 +706,44 @@ function startCropResize(event: PointerEvent, handle: CropHandle) {
   if (!bounds) return
 
   cropDragStart = {
+    mode: 'resize',
     pointerX: event.clientX,
     pointerY: event.clientY,
     boundsWidth: bounds.width,
     boundsHeight: bounds.height,
     handle,
-    rect: { ...cropRect }
+    rect: { ...cropRect },
+    panX: cropImagePan.x,
+    panY: cropImagePan.y
   }
   ;(event.currentTarget as HTMLButtonElement).setPointerCapture(event.pointerId)
+}
+
+function startCropPan(event: PointerEvent) {
+  if (cropSaving.value || !cropStage.value) return
+  const bounds = cropStage.value.getBoundingClientRect()
+  const x = (event.clientX - bounds.left) / bounds.width
+  const y = (event.clientY - bounds.top) / bounds.height
+  if (
+    x < cropRect.x ||
+    x > cropRect.x + cropRect.width ||
+    y < cropRect.y ||
+    y > cropRect.y + cropRect.height
+  ) {
+    return
+  }
+
+  cropDragStart = {
+    mode: 'pan',
+    pointerX: event.clientX,
+    pointerY: event.clientY,
+    boundsWidth: bounds.width,
+    boundsHeight: bounds.height,
+    rect: { ...cropRect },
+    panX: cropImagePan.x,
+    panY: cropImagePan.y
+  }
+  cropStage.value.setPointerCapture(event.pointerId)
 }
 
 function moveCrop(event: PointerEvent) {
@@ -511,6 +752,26 @@ function moveCrop(event: PointerEvent) {
   const { handle, rect, boundsWidth, boundsHeight } = cropDragStart
   const dx = (event.clientX - cropDragStart.pointerX) / boundsWidth
   const dy = (event.clientY - cropDragStart.pointerY) / boundsHeight
+  if (cropDragStart.mode === 'pan') {
+    const scale = cropImageScale.value
+    let minX = -0.5 + scale / 2
+    let maxX = 0.5 - scale / 2
+    let minY = -0.5 + scale / 2
+    let maxY = 0.5 - scale / 2
+
+    if (cropImageFit.value === 'fit') {
+      minX = rect.x + rect.width - (0.5 + scale / 2)
+      maxX = rect.x - (0.5 - scale / 2)
+      minY = rect.y + rect.height - (0.5 + scale / 2)
+      maxY = rect.y - (0.5 - scale / 2)
+    }
+
+    cropImagePan.x = Math.max(minX, Math.min(maxX, cropDragStart.panX + dx))
+    cropImagePan.y = Math.max(minY, Math.min(maxY, cropDragStart.panY + dy))
+    return
+  }
+
+  if (!handle) return
   const minSize = 0.12
   let left = rect.x
   let top = rect.y
@@ -532,6 +793,13 @@ function moveCrop(event: PointerEvent) {
     width: right - left,
     height: bottom - top
   })
+
+  cropImageScale.value =
+    cropImageFit.value === 'fit'
+      ? Math.max(cropRect.width, cropRect.height)
+      : Math.min(cropRect.width, cropRect.height)
+  cropImagePan.x = 0
+  cropImagePan.y = 0
 }
 
 function endCropDrag() {
@@ -544,22 +812,21 @@ function replaceCropPhoto() {
   uploadInput.value.click()
 }
 
-async function uploadFile(file: File) {
+async function uploadFile(
+  file: File,
+  folder: string,
+  prefix: string
+): Promise<string> {
   const formData = new FormData()
   formData.append('file', file)
-  formData.append('folder', uploadFolder.value)
-  formData.append('prefix', uploadPrefix.value)
+  formData.append('folder', folder)
+  formData.append('prefix', prefix)
 
-  const result = await api('/api/admin/upload', {
+  const result = (await api('/api/admin/upload', {
     method: 'POST',
     body: formData
-  })
-  const [resource, field] = uploadTarget.value.split('.')
-  if (!resource || !field || !(resource in forms)) {
-    throw new Error('Invalid upload target.')
-  }
-  forms[resource as ResourceName][field] = result.path
-  notice.value = `Uploaded to ${result.path}`
+  })) as { path: string }
+  return result.path
 }
 
 async function uploadImage(event: Event) {
@@ -570,7 +837,10 @@ async function uploadImage(event: Event) {
   try {
     await openCrop(file)
   } catch (error) {
-    notice.value = error instanceof Error ? error.message : 'Upload failed.'
+    showToast(
+      errorMessage(error, 'Could not prepare image for cropping.'),
+      'error'
+    )
   } finally {
     input.value = ''
   }
@@ -578,19 +848,23 @@ async function uploadImage(event: Event) {
 
 async function applyCrop() {
   const image = cropSourceImage
-  if (!image || cropSaving.value) return
+  const target = cropPendingPreviewUrl.value
+  if (!image || !target || cropSaving.value) return
 
   cropSaving.value = true
-  cropProgress.value = 'processing'
+  showToast('Preparing crop...', 'loading')
   try {
-    const sourceX = cropRect.x * image.naturalWidth
-    const sourceY = cropRect.y * image.naturalHeight
-    const sourceWidth = cropRect.width * image.naturalWidth
-    const sourceHeight = cropRect.height * image.naturalHeight
-    const scale = Math.min(1, 1800 / Math.max(sourceWidth, sourceHeight))
+    const scale = cropImageScale.value
+    const imageLeft = 0.5 - scale / 2 + cropImagePan.x
+    const imageTop = 0.5 - scale / 2 + cropImagePan.y
+    const sourceX = ((cropRect.x - imageLeft) / scale) * image.naturalWidth
+    const sourceY = ((cropRect.y - imageTop) / scale) * image.naturalHeight
+    const sourceWidth = (cropRect.width / scale) * image.naturalWidth
+    const sourceHeight = (cropRect.height / scale) * image.naturalHeight
+    const outputScale = Math.min(1, 1800 / Math.max(sourceWidth, sourceHeight))
     const canvas = document.createElement('canvas')
-    canvas.width = Math.max(1, Math.round(sourceWidth * scale))
-    canvas.height = Math.max(1, Math.round(sourceHeight * scale))
+    canvas.width = Math.max(1, Math.round(sourceWidth * outputScale))
+    canvas.height = Math.max(1, Math.round(sourceHeight * outputScale))
     const context = canvas.getContext('2d')
     if (!context) throw new Error('Could not prepare the cropped image.')
     context.drawImage(
@@ -612,20 +886,29 @@ async function applyCrop() {
         0.92
       )
     })
-    cropProgress.value = 'uploading'
     const filename = (cropFile?.name || 'cropped-image.jpg').replace(
       /\.[^.]+$/,
       '.jpg'
     )
-    await uploadFile(new File([blob], filename, { type: 'image/jpeg' }))
+    const file = new File([blob], filename, { type: 'image/jpeg' })
+    const previewUrl = URL.createObjectURL(file)
+    const previous = pendingImages[target]
+    pendingImages[target] = {
+      file,
+      previewUrl,
+      folder: uploadFolder.value,
+      prefix: uploadPrefix.value
+    }
+    if (previous) URL.revokeObjectURL(previous.previewUrl)
     closeCrop()
+    showToast('Crop ready. It will upload when you save this item.', 'success')
   } catch (error) {
-    notice.value =
+    showToast(
       error instanceof DOMException && error.name === 'SecurityError'
-        ? 'This image host does not allow browser cropping. Try an image URL that allows CORS or upload the image file.'
-        : error instanceof Error
-          ? error.message
-          : 'Upload failed.'
+        ? 'This image host blocks browser cropping. Use a direct image URL that allows access, or upload the image file.'
+        : errorMessage(error, 'Could not crop the image.'),
+      'error'
+    )
   } finally {
     cropSaving.value = false
   }
@@ -635,12 +918,21 @@ onMounted(async () => {
   await checkSession()
   if (authenticated.value) await loadData()
 })
+
+onBeforeUnmount(() => {
+  if (toastTimer) clearTimeout(toastTimer)
+  if (cropObjectUrl) URL.revokeObjectURL(cropObjectUrl)
+  for (const pending of Object.values(pendingImages)) {
+    URL.revokeObjectURL(pending.previewUrl)
+  }
+})
 </script>
 
 <template>
   <main class="admin-page">
-    <section v-if="!authChecked" class="admin-loading">
-      Checking access...
+    <section v-if="!authChecked" class="admin-loading" role="status">
+      <span class="admin-loading-spinner" aria-hidden="true" />
+      <span>Checking access...</span>
     </section>
 
     <section v-else-if="!authenticated" class="admin-login">
@@ -657,8 +949,14 @@ onMounted(async () => {
             autocomplete="current-password"
             required
           />
-          <button type="submit">Enter dashboard</button>
-          <p v-if="loginError" class="admin-error">{{ loginError }}</p>
+          <button type="submit" :disabled="loginLoading">
+            <span
+              v-if="loginLoading"
+              class="admin-button-spinner"
+              aria-hidden="true"
+            />
+            {{ loginLoading ? 'Signing in...' : 'Enter dashboard' }}
+          </button>
         </form>
       </div>
     </section>
@@ -671,7 +969,18 @@ onMounted(async () => {
         </div>
         <div class="admin-header-actions">
           <a href="/" target="_blank" rel="noopener">View site</a>
-          <button type="button" @click="logout">Log out</button>
+          <button
+            type="button"
+            :disabled="logoutLoading || loading"
+            @click="logout"
+          >
+            <span
+              v-if="logoutLoading"
+              class="admin-button-spinner"
+              aria-hidden="true"
+            />
+            {{ logoutLoading ? 'Signing out...' : 'Log out' }}
+          </button>
         </div>
       </header>
 
@@ -680,6 +989,7 @@ onMounted(async () => {
           v-for="tab in tabs"
           :key="tab.key"
           type="button"
+          :disabled="!!savingResource"
           :class="{ active: activeTab === tab.key }"
           @click="activeTab = tab.key"
         >
@@ -687,7 +997,6 @@ onMounted(async () => {
         </button>
       </nav>
 
-      <p v-if="notice" class="admin-notice">{{ notice }}</p>
       <input
         ref="uploadInput"
         class="admin-upload-input"
@@ -696,7 +1005,10 @@ onMounted(async () => {
         @change="uploadImage"
       />
 
-      <div v-if="loading" class="admin-loading">Loading content...</div>
+      <div v-if="loading" class="admin-loading">
+        <span class="admin-loading-spinner" aria-hidden="true" />
+        <span>Loading content...</span>
+      </div>
 
       <div v-else class="admin-workspace">
         <div
@@ -723,13 +1035,20 @@ onMounted(async () => {
               </h2>
             </div>
             <div class="admin-section-actions">
-              <button type="button" @click="reset(activeTab)">Clear</button>
+              <button
+                type="button"
+                :disabled="!!savingResource"
+                @click="clearForm(activeTab)"
+              >
+                Clear
+              </button>
               <button
                 v-if="editorModalOpen"
                 type="button"
                 class="admin-modal-close"
                 aria-label="Cancel edit"
                 title="Cancel edit"
+                :disabled="!!savingResource"
                 @click="closeEditor"
               >
                 <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -738,9 +1057,9 @@ onMounted(async () => {
               </button>
             </div>
           </div>
-
           <form
             v-if="activeTab === 'projects'"
+            :inert="savingResource === 'projects'"
             @submit.prevent="save('projects')"
           >
             <label
@@ -764,6 +1083,7 @@ onMounted(async () => {
                 v-model="forms.projects.image_1"
                 required
                 placeholder="https://images.unsplash.com/... or /images/project/file.jpg"
+                @input="clearPendingImage('projects', 'image_1')"
               /><button
                 type="button"
                 @click="chooseUpload('project', '', 'projects.image_1')"
@@ -771,21 +1091,20 @@ onMounted(async () => {
                 Upload
               </button></label
             >
-            <div v-if="forms.projects.image_1" class="admin-image-preview">
-              <img :src="forms.projects.image_1" alt="Image 1 preview" />
+            <div
+              v-if="previewImage('projects', 'image_1')"
+              class="admin-image-preview"
+            >
+              <img
+                :src="previewImage('projects', 'image_1')"
+                alt="Image 1 preview"
+              />
               <button
                 type="button"
                 class="admin-preview-crop"
                 aria-label="Edit image 1 crop"
                 title="Edit crop"
-                @click="
-                  editPreviewCrop(
-                    forms.projects.image_1,
-                    'project',
-                    '',
-                    'projects.image_1'
-                  )
-                "
+                @click="editPreviewCrop('projects', 'image_1', 'project', '')"
               >
                 <svg viewBox="0 0 24 24" aria-hidden="true">
                   <path d="M8 3H3v5m13-5h5v5m0 8v5h-5M8 21H3v-5M8 8h8v8H8z" />
@@ -796,6 +1115,7 @@ onMounted(async () => {
               >Image 2 — URL or local path<input
                 v-model="forms.projects.image_2"
                 placeholder="https://..."
+                @input="clearPendingImage('projects', 'image_2')"
               /><button
                 type="button"
                 @click="chooseUpload('project', '', 'projects.image_2')"
@@ -803,21 +1123,20 @@ onMounted(async () => {
                 Upload
               </button></label
             >
-            <div v-if="forms.projects.image_2" class="admin-image-preview">
-              <img :src="forms.projects.image_2" alt="Image 2 preview" />
+            <div
+              v-if="previewImage('projects', 'image_2')"
+              class="admin-image-preview"
+            >
+              <img
+                :src="previewImage('projects', 'image_2')"
+                alt="Image 2 preview"
+              />
               <button
                 type="button"
                 class="admin-preview-crop"
                 aria-label="Edit image 2 crop"
                 title="Edit crop"
-                @click="
-                  editPreviewCrop(
-                    forms.projects.image_2,
-                    'project',
-                    '',
-                    'projects.image_2'
-                  )
-                "
+                @click="editPreviewCrop('projects', 'image_2', 'project', '')"
               >
                 <svg viewBox="0 0 24 24" aria-hidden="true">
                   <path d="M8 3H3v5m13-5h5v5m0 8v5h-5M8 21H3v-5M8 8h8v8H8z" />
@@ -828,6 +1147,7 @@ onMounted(async () => {
               >Image 3 — URL or local path<input
                 v-model="forms.projects.image_3"
                 placeholder="https://..."
+                @input="clearPendingImage('projects', 'image_3')"
               /><button
                 type="button"
                 @click="chooseUpload('project', '', 'projects.image_3')"
@@ -835,21 +1155,20 @@ onMounted(async () => {
                 Upload
               </button></label
             >
-            <div v-if="forms.projects.image_3" class="admin-image-preview">
-              <img :src="forms.projects.image_3" alt="Image 3 preview" />
+            <div
+              v-if="previewImage('projects', 'image_3')"
+              class="admin-image-preview"
+            >
+              <img
+                :src="previewImage('projects', 'image_3')"
+                alt="Image 3 preview"
+              />
               <button
                 type="button"
                 class="admin-preview-crop"
                 aria-label="Edit image 3 crop"
                 title="Edit crop"
-                @click="
-                  editPreviewCrop(
-                    forms.projects.image_3,
-                    'project',
-                    '',
-                    'projects.image_3'
-                  )
-                "
+                @click="editPreviewCrop('projects', 'image_3', 'project', '')"
               >
                 <svg viewBox="0 0 24 24" aria-hidden="true">
                   <path d="M8 3H3v5m13-5h5v5m0 8v5h-5M8 21H3v-5M8 8h8v8H8z" />
@@ -862,11 +1181,18 @@ onMounted(async () => {
                 type="number"
                 min="0"
             /></label>
-            <button class="admin-primary" type="submit">Save project</button>
+            <button
+              class="admin-primary"
+              type="submit"
+              :disabled="savingResource === 'projects'"
+            >
+              Save project
+            </button>
           </form>
 
           <form
             v-else-if="activeTab === 'films'"
+            :inert="savingResource === 'films'"
             @submit.prevent="save('films')"
           >
             <label>Title<input v-model="forms.films.title" required /></label>
@@ -888,6 +1214,7 @@ onMounted(async () => {
                 v-model="forms.films.landscape_image"
                 required
                 placeholder="https://..."
+                @input="clearPendingImage('films', 'landscape_image')"
               /><button
                 type="button"
                 @click="chooseUpload('film', 'L', 'films.landscape_image')"
@@ -896,11 +1223,11 @@ onMounted(async () => {
               </button></label
             >
             <div
-              v-if="forms.films.landscape_image"
+              v-if="previewImage('films', 'landscape_image')"
               class="admin-image-preview landscape"
             >
               <img
-                :src="forms.films.landscape_image"
+                :src="previewImage('films', 'landscape_image')"
                 alt="Landscape image preview"
               />
               <button
@@ -909,12 +1236,7 @@ onMounted(async () => {
                 aria-label="Edit landscape image crop"
                 title="Edit crop"
                 @click="
-                  editPreviewCrop(
-                    forms.films.landscape_image,
-                    'film',
-                    'L',
-                    'films.landscape_image'
-                  )
+                  editPreviewCrop('films', 'landscape_image', 'film', 'L')
                 "
               >
                 <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -927,6 +1249,7 @@ onMounted(async () => {
                 v-model="forms.films.portrait_image"
                 required
                 placeholder="https://..."
+                @input="clearPendingImage('films', 'portrait_image')"
               /><button
                 type="button"
                 @click="chooseUpload('film', 'P', 'films.portrait_image')"
@@ -935,11 +1258,11 @@ onMounted(async () => {
               </button></label
             >
             <div
-              v-if="forms.films.portrait_image"
+              v-if="previewImage('films', 'portrait_image')"
               class="admin-image-preview portrait"
             >
               <img
-                :src="forms.films.portrait_image"
+                :src="previewImage('films', 'portrait_image')"
                 alt="Portrait image preview"
               />
               <button
@@ -947,14 +1270,7 @@ onMounted(async () => {
                 class="admin-preview-crop"
                 aria-label="Edit portrait image crop"
                 title="Edit crop"
-                @click="
-                  editPreviewCrop(
-                    forms.films.portrait_image,
-                    'film',
-                    'P',
-                    'films.portrait_image'
-                  )
-                "
+                @click="editPreviewCrop('films', 'portrait_image', 'film', 'P')"
               >
                 <svg viewBox="0 0 24 24" aria-hidden="true">
                   <path d="M8 3H3v5m13-5h5v5m0 8v5h-5M8 21H3v-5M8 8h8v8H8z" />
@@ -967,11 +1283,18 @@ onMounted(async () => {
                 type="number"
                 min="0"
             /></label>
-            <button class="admin-primary" type="submit">Save film</button>
+            <button
+              class="admin-primary"
+              type="submit"
+              :disabled="savingResource === 'films'"
+            >
+              Save film
+            </button>
           </form>
 
           <form
             v-else-if="activeTab === 'certificates'"
+            :inert="savingResource === 'certificates'"
             @submit.prevent="save('certificates')"
           >
             <label
@@ -982,6 +1305,7 @@ onMounted(async () => {
                 v-model="forms.certificates.image"
                 required
                 placeholder="https://..."
+                @input="clearPendingImage('certificates', 'image')"
               /><button
                 type="button"
                 @click="chooseUpload('certificate', '', 'certificates.image')"
@@ -989,9 +1313,12 @@ onMounted(async () => {
                 Upload
               </button></label
             >
-            <div v-if="forms.certificates.image" class="admin-image-preview">
+            <div
+              v-if="previewImage('certificates', 'image')"
+              class="admin-image-preview"
+            >
               <img
-                :src="forms.certificates.image"
+                :src="previewImage('certificates', 'image')"
                 alt="Certificate image preview"
               />
               <button
@@ -1000,12 +1327,7 @@ onMounted(async () => {
                 aria-label="Edit certificate image crop"
                 title="Edit crop"
                 @click="
-                  editPreviewCrop(
-                    forms.certificates.image,
-                    'certificate',
-                    '',
-                    'certificates.image'
-                  )
+                  editPreviewCrop('certificates', 'image', 'certificate', '')
                 "
               >
                 <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -1019,13 +1341,18 @@ onMounted(async () => {
                 type="number"
                 min="0"
             /></label>
-            <button class="admin-primary" type="submit">
+            <button
+              class="admin-primary"
+              type="submit"
+              :disabled="savingResource === 'certificates'"
+            >
               Save certificate
             </button>
           </form>
 
           <form
             v-else-if="activeTab === 'gallery-categories'"
+            :inert="savingResource === 'gallery-categories'"
             @submit.prevent="save('gallery-categories')"
           >
             <label
@@ -1043,12 +1370,20 @@ onMounted(async () => {
                 type="number"
                 min="0"
             /></label>
-            <button class="admin-primary" type="submit">
+            <button
+              class="admin-primary"
+              type="submit"
+              :disabled="savingResource === 'gallery-categories'"
+            >
               Save gallery category
             </button>
           </form>
 
-          <form v-else @submit.prevent="save('galleries')">
+          <form
+            v-else
+            :inert="savingResource === 'galleries'"
+            @submit.prevent="save('galleries')"
+          >
             <label
               >Category<select v-model="forms.galleries.category_id" required>
                 <option value="" disabled>Select a category</option>
@@ -1069,6 +1404,7 @@ onMounted(async () => {
                 v-model="forms.galleries.image"
                 required
                 placeholder="https://..."
+                @input="clearPendingImage('galleries', 'image')"
               /><button
                 type="button"
                 @click="
@@ -1082,8 +1418,14 @@ onMounted(async () => {
                 Upload
               </button></label
             >
-            <div v-if="forms.galleries.image" class="admin-image-preview">
-              <img :src="forms.galleries.image" alt="Gallery image preview" />
+            <div
+              v-if="previewImage('galleries', 'image')"
+              class="admin-image-preview"
+            >
+              <img
+                :src="previewImage('galleries', 'image')"
+                alt="Gallery image preview"
+              />
               <button
                 type="button"
                 class="admin-preview-crop"
@@ -1091,10 +1433,10 @@ onMounted(async () => {
                 title="Edit crop"
                 @click="
                   editPreviewCrop(
-                    forms.galleries.image,
+                    'galleries',
+                    'image',
                     `gallery/${selectedGalleryCategory?.slug || 'uncategorized'}`,
-                    '',
-                    'galleries.image'
+                    ''
                   )
                 "
               >
@@ -1116,7 +1458,11 @@ onMounted(async () => {
                 type="number"
                 min="0"
             /></label>
-            <button class="admin-primary" type="submit">
+            <button
+              class="admin-primary"
+              type="submit"
+              :disabled="savingResource === 'galleries'"
+            >
               Save gallery item
             </button>
           </form>
@@ -1161,8 +1507,18 @@ onMounted(async () => {
               </p>
             </div>
             <div class="admin-item-actions">
-              <button type="button" @click="edit(activeTab, item)">Edit</button>
-              <button type="button" @click="requestDelete(activeTab, item)">
+              <button
+                type="button"
+                :disabled="!!savingResource"
+                @click="edit(activeTab, item)"
+              >
+                Edit
+              </button>
+              <button
+                type="button"
+                :disabled="!!savingResource"
+                @click="requestDelete(activeTab, item)"
+              >
                 Delete
               </button>
             </div>
@@ -1194,7 +1550,6 @@ onMounted(async () => {
         <p id="delete-description">
           “{{ deleteTarget.label }}” will be permanently removed.
         </p>
-        <p v-if="deleteError" class="admin-error">{{ deleteError }}</p>
         <div class="admin-confirm-actions">
           <button
             type="button"
@@ -1235,6 +1590,32 @@ onMounted(async () => {
           </div>
         </div>
         <div
+          class="admin-crop-fit"
+          role="group"
+          aria-label="Image fitting mode"
+        >
+          <button
+            type="button"
+            :class="{ active: cropImageFit === 'full' }"
+            :aria-pressed="cropImageFit === 'full'"
+            title="Show the full image inside the crop frame"
+            :disabled="cropSaving"
+            @click="setCropImageFit('full')"
+          >
+            Full
+          </button>
+          <button
+            type="button"
+            :class="{ active: cropImageFit === 'fit' }"
+            :aria-pressed="cropImageFit === 'fit'"
+            title="Fill the crop frame with the image"
+            :disabled="cropSaving"
+            @click="setCropImageFit('fit')"
+          >
+            Fit
+          </button>
+        </div>
+        <div
           ref="cropStage"
           class="admin-crop-stage"
           :style="{
@@ -1245,9 +1626,11 @@ onMounted(async () => {
           @pointerup="endCropDrag"
           @pointercancel="endCropDrag"
           @lostpointercapture="endCropDrag"
+          @pointerdown="startCropPan"
         >
           <img
             :src="cropImageSrc"
+            :style="cropImageStyle()"
             alt="Photo being cropped"
             draggable="false"
           />
@@ -1307,13 +1690,7 @@ onMounted(async () => {
             aria-live="polite"
           >
             <span class="admin-crop-spinner" aria-hidden="true" />
-            <span>
-              {{
-                cropProgress === 'uploading'
-                  ? 'Uploading image...'
-                  : 'Preparing crop...'
-              }}
-            </span>
+            <span>Preparing crop...</span>
           </div>
         </div>
         <div class="admin-crop-actions">
@@ -1323,7 +1700,7 @@ onMounted(async () => {
             aria-label="Cancel crop"
             title="Cancel"
             :disabled="cropSaving"
-            @click="closeCrop"
+            @click="cancelCrop"
           >
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <path d="m6 6 12 12M18 6 6 18" />
@@ -1333,13 +1710,7 @@ onMounted(async () => {
             type="button"
             class="crop-done"
             aria-label="Finish crop"
-            :title="
-              cropSaving
-                ? cropProgress === 'uploading'
-                  ? 'Uploading image'
-                  : 'Preparing crop'
-                : 'Done'
-            "
+            :title="cropSaving ? 'Preparing crop' : 'Done'"
             :disabled="cropSaving"
             @click="applyCrop"
           >
@@ -1366,4 +1737,37 @@ onMounted(async () => {
       </div>
     </div>
   </main>
+  <div
+    v-if="toast"
+    :key="toast.id"
+    class="admin-toast"
+    :class="`toast-${toast.type}`"
+    :role="toast.type === 'error' ? 'alert' : 'status'"
+    aria-live="polite"
+    aria-atomic="true"
+  >
+    <span v-if="toast.type === 'loading'" class="admin-toast-spinner" />
+    <svg
+      v-else-if="toast.type === 'success'"
+      class="admin-toast-icon"
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+    >
+      <path d="m5 12 4.5 4.5L19 7" />
+    </svg>
+    <svg v-else class="admin-toast-icon" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M12 3 2.8 20h18.4L12 3Z" />
+      <path d="M12 9v5m0 3h.01" />
+    </svg>
+    <p>{{ toast.message }}</p>
+    <button
+      type="button"
+      aria-label="Dismiss notification"
+      @click="dismissToast"
+    >
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="m6 6 12 12M18 6 6 18" />
+      </svg>
+    </button>
+  </div>
 </template>
